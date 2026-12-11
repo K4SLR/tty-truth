@@ -1,0 +1,16 @@
+[package]
+name = "tty-truth"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded VT100 terminal deception firewall and sanitizer for AI coding agents"
+license = "MIT"
+readme = "README.md"
+keywords = ["security", "terminal", "vt100", "prompt-injection", "ai-agents"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vte = "0.15"
