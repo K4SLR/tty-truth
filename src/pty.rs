@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::thread;
 
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 
 use crate::{MAX_COLS, MAX_PTY_ROWS, PtyRunConfig, StreamCapture};
 
@@ -124,6 +124,53 @@ fn drain_reader<R: Read, W: Write>(
     })
 }
 
+trait ManagedChild {
+    type Status;
+
+    fn kill_child(&mut self) -> io::Result<()>;
+    fn wait_child(&mut self) -> io::Result<Self::Status>;
+}
+
+impl ManagedChild for Box<dyn Child + Send + Sync> {
+    type Status = ExitStatus;
+
+    fn kill_child(&mut self) -> io::Result<()> {
+        self.as_mut().kill()
+    }
+
+    fn wait_child(&mut self) -> io::Result<Self::Status> {
+        self.as_mut().wait()
+    }
+}
+
+struct ChildGuard<C: ManagedChild> {
+    child: Option<C>,
+}
+
+impl<C: ManagedChild> ChildGuard<C> {
+    fn new(child: C) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn wait(&mut self) -> io::Result<C::Status> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(io::Error::other("child process already waited"));
+        };
+        let status = child.wait_child()?;
+        self.child = None;
+        Ok(status)
+    }
+}
+
+impl<C: ManagedChild> Drop for ChildGuard<C> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill_child();
+            let _ = child.wait_child();
+        }
+    }
+}
+
 pub fn run_pty(
     program: &str,
     args: &[String],
@@ -148,10 +195,11 @@ pub fn run_pty(
         cmd.cwd(cwd);
     }
 
-    let mut child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|err| PtyError::SpawnFailed(err.to_string()))?;
+    let mut child = ChildGuard::new(
+        pair.slave
+            .spawn_command(cmd)
+            .map_err(|err| PtyError::SpawnFailed(err.to_string()))?,
+    );
     drop(pair.slave);
 
     let reader = pair
@@ -169,7 +217,9 @@ pub fn run_pty(
     let writer: Option<io::Sink> = None;
 
     let max_bytes = config.max_bytes;
-    let reader_thread = thread::spawn(move || drain_reader(reader, writer, max_bytes));
+    let reader_thread = thread::Builder::new()
+        .spawn(move || drain_reader(reader, writer, max_bytes))
+        .map_err(|err| PtyError::ReaderSetup(err.to_string()))?;
 
     let status = child
         .wait()
@@ -188,8 +238,10 @@ pub fn run_pty(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io::Cursor;
+    use std::rc::Rc;
 
     use super::*;
 
@@ -209,6 +261,65 @@ mod tests {
             }
             Ok(to_copy)
         }
+    }
+
+    struct FakeChild {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        fail_wait: bool,
+    }
+
+    impl ManagedChild for FakeChild {
+        type Status = ();
+
+        fn kill_child(&mut self) -> io::Result<()> {
+            self.events.borrow_mut().push("kill");
+            Ok(())
+        }
+
+        fn wait_child(&mut self) -> io::Result<Self::Status> {
+            self.events.borrow_mut().push("wait");
+            if self.fail_wait {
+                Err(io::Error::other("simulated wait failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn child_guard_kills_and_waits_on_early_drop() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let guard = ChildGuard::new(FakeChild {
+            events: Rc::clone(&events),
+            fail_wait: false,
+        });
+        drop(guard);
+        assert_eq!(*events.borrow(), ["kill", "wait"]);
+    }
+
+    #[test]
+    fn child_guard_disarms_after_successful_wait() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut guard = ChildGuard::new(FakeChild {
+            events: Rc::clone(&events),
+            fail_wait: false,
+        });
+        assert!(guard.wait().is_ok());
+        assert!(guard.wait().is_err());
+        drop(guard);
+        assert_eq!(*events.borrow(), ["wait"]);
+    }
+
+    #[test]
+    fn child_guard_cleans_up_after_failed_wait() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut guard = ChildGuard::new(FakeChild {
+            events: Rc::clone(&events),
+            fail_wait: true,
+        });
+        assert!(guard.wait().is_err());
+        drop(guard);
+        assert_eq!(*events.borrow(), ["wait", "kill", "wait"]);
     }
 
     #[test]

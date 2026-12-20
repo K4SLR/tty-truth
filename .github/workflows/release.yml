@@ -8,30 +8,34 @@ on:
 permissions:
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   build:
-    name: Build (${{ matrix.artifact_suffix }})
+    name: Build (${{ matrix.job_name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
+            job_name: x86_64-windows
             target: x86_64-pc-windows-msvc
             artifact_suffix: x86_64-windows
             archive: zip
           - os: ubuntu-latest
+            job_name: x86_64-linux
             target: x86_64-unknown-linux-gnu
             artifact_suffix: x86_64-linux
             archive: tar.gz
           - os: macos-latest
+            job_name: macos
             target: aarch64-apple-darwin
             artifact_suffix: aarch64-macos
-            archive: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_suffix: x86_64-macos
+            extra_target: x86_64-apple-darwin
+            extra_artifact_suffix: x86_64-macos
             archive: tar.gz
 
     steps:
@@ -57,13 +61,27 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable && rustup target add "$TARGET"
+          EXTRA_TARGET: ${{ matrix.extra_target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          rustup target add "$TARGET"
+          if [[ -n "${EXTRA_TARGET:-}" ]]; then
+            rustup target add "$EXTRA_TARGET"
+          fi
 
       - name: Build release binary
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET"
+          EXTRA_TARGET: ${{ matrix.extra_target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET"
+          if [[ -n "${EXTRA_TARGET:-}" ]]; then
+            cargo build --release --locked --target "$EXTRA_TARGET"
+          fi
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
@@ -72,12 +90,30 @@ jobs:
           TARGET: ${{ matrix.target }}
           RELEASE_TAG: ${{ github.ref_name }}
           ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          EXTRA_TARGET: ${{ matrix.extra_target }}
+          EXTRA_ARTIFACT_SUFFIX: ${{ matrix.extra_artifact_suffix }}
         run: |
           set -euo pipefail
-          rm -rf dist
-          mkdir -p dist/pkg
-          cp -- "target/${TARGET}/release/tty-truth" LICENSE README.md dist/pkg/
-          COPYFILE_DISABLE=1 tar -C dist/pkg -czf "dist/tty-truth-${RELEASE_TAG}-${ARTIFACT_SUFFIX}.tar.gz" -- tty-truth LICENSE README.md
+          package_target() {
+            local target="$1"
+            local suffix="$2"
+            local stage="dist/pkg-${suffix}"
+            rm -rf -- "$stage"
+            mkdir -p -- "$stage"
+            cp -- "target/${target}/release/tty-truth" LICENSE README.md "${stage}/"
+            COPYFILE_DISABLE=1 tar -C "$stage" -czf "dist/tty-truth-${RELEASE_TAG}-${suffix}.tar.gz" -- tty-truth LICENSE README.md
+            rm -rf -- "$stage"
+          }
+          rm -rf -- dist
+          mkdir -p -- dist
+          package_target "$TARGET" "$ARTIFACT_SUFFIX"
+          if [[ -n "${EXTRA_TARGET:-}" || -n "${EXTRA_ARTIFACT_SUFFIX:-}" ]]; then
+            if [[ -z "${EXTRA_TARGET:-}" || -z "${EXTRA_ARTIFACT_SUFFIX:-}" ]]; then
+              printf 'Both extra_target and extra_artifact_suffix must be set together\n' >&2
+              exit 1
+            fi
+            package_target "$EXTRA_TARGET" "$EXTRA_ARTIFACT_SUFFIX"
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -100,7 +136,7 @@ jobs:
       - name: Upload release archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ matrix.artifact_suffix }}
+          name: release-${{ matrix.job_name }}
           path: dist/tty-truth-*.${{ matrix.archive }}
           if-no-files-found: error
 
